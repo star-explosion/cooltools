@@ -1,0 +1,234 @@
+name: Check pileup I/O
+on:
+  push:
+    branches: ['verify/pileup-f573e29']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install project dependencies
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^^)" = "06339302a3750bb1ddff42fea49598806d0b40c9"
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install numpy cython flake8
+          python -m pip install -r requirements-dev.txt
+          python -m pip install -e .
+      - name: Compare pileup outputs, HDF5 calls and time
+        if: matrix.python == '3.12'
+        run: |
+          python -u - <<'PY'
+          import platform, subprocess, types, time, statistics, sys, warnings
+          from unittest.mock import patch
+          from collections import Counter
+          import bioframe, cooler, numpy as np, pandas as pd, h5py
+          from cooltools.api import snipping as new
+          old = types.ModuleType('cooltools.api.before_snipping')
+          old.__package__ = 'cooltools.api'
+          sys.modules[old.__name__] = old
+          source = subprocess.check_output(['git','show','HEAD^^:cooltools/api/snipping.py'],text=True)
+          exec(compile(source,'before_snipping.py','exec'),old.__dict__)
+          prior = types.ModuleType('cooltools.api.prior_snipping')
+          prior.__package__ = 'cooltools.api'
+          sys.modules[prior.__name__] = prior
+          prev = subprocess.check_output(['git','show','HEAD^:cooltools/api/snipping.py'],text=True)
+          exec(compile(prev,'prior_snipping.py','exec'),prior.__dict__)
+          print('ENV',platform.python_version(),np.__version__,pd.__version__,cooler.__version__,bioframe.__version__,new.__file__)
+          clr = cooler.Cooler('tests/data/CN.mm9.1000kb.cool')
+          view = bioframe.read_table('tests/data/CN.mm9.toy_regions.bed',schema='bed4')
+          exp = pd.read_table('tests/data/CN.mm9.toy_expected.tsv')
+          features = pd.read_table('tests/data/CN.mm9.toy_features.bed',names=['chrom','start','end'])
+          warnings.filterwarnings('ignore',message='Some features do not have view')
+          def check(a,b):
+              assert a.shape==b.shape and a.dtype==b.dtype
+              np.testing.assert_array_equal(a,b)
+          def run(mod,bed,kw):
+              return mod.pileup(clr,bed.copy(),nproc=1,**kw)
+          options = [dict(),dict(clr_weight_name=None),dict(view_df=view),dict(view_df=view,expected_df=exp)]
+          windows=pd.DataFrame({'chrom':['chr2','chr1','chr1','chr2'],'start':[112,80,108,113],'end':[117,85,113,118]})
+          windows[['start','end']] *= 1000000
+          pairs = windows.add_suffix('1').join(windows.add_suffix('2'))
+          pairs[['start2','end2']] += 5000000
+          n=0
+          for bed in [windows,pairs]:
+              for flank in [None,2000000]:
+                  for config in options:
+                      kw=dict(config,flank=flank)
+                      a,b=[run(mod,bed,kw) for mod in [old,new]]
+                      check(a,b)
+                      assert np.isfinite(b).any()
+                      n+=1
+          print('CONTROL',n,'BED and BEDPE stacks match, including NaN positions')
+          rect = view.copy()
+          rect.loc[1,'end'] = 130000000
+          for balance in [False,True,'weight']:
+              for sparse in [True,False]:
+                  snips=[m.CoolerSnipper(clr,view_df=rect,cooler_opts={'balance':balance,'sparse':sparse},min_diag=None) for m in [old,new]]
+                  for key in [('foo','bar'),('bar','foo'),('bar','bar'),('foo','foo')]:
+                      mats=[s.select(*key) for s in snips]
+                      check(*[x.toarray() if sparse else x for x in mats])
+                      for attr in ['_isnan1','_isnan2']:
+                          check(*[getattr(s,attr) for s in snips])
+                      assert snips[0].offsets==snips[1].offsets
+          print('CONTROL 24 rectangular and same-region selections match')
+          def observe(m,bed,kw):
+              calls=Counter()
+              original=clr.offset
+              getitem=h5py.Dataset.__getitem__
+              def offset(*args,**kwargs):
+                  calls['offset']+=1
+                  return original(*args,**kwargs)
+              def read(dataset,*args,**kwargs):
+                  calls['reads']+=1
+                  if dataset.name in ('/bins/start','/bins/weight'): calls[dataset.name]+=1
+                  return getitem(dataset,*args,**kwargs)
+              with patch.object(clr,'offset',offset), patch.object(h5py.Dataset,'__getitem__',read):
+                  a=run(m,bed,kw)
+              return a,calls
+          for name,bed,kw in [
+              ('toy-default',features,dict(flank=2000000)),
+              ('toy-raw',features,dict(flank=2000000,clr_weight_name=None)),
+              ('observed-expected',windows,dict(flank=None,view_df=view,expected_df=exp)),
+              ('one-region',windows.iloc[2:3],dict(flank=None)),
+              ('1000-windows',pd.concat([windows]*250,ignore_index=True),dict(flank=None))]:
+              a,ca=observe(old,bed,kw)
+              b,cb=observe(new,bed,kw)
+              check(a,b)
+              assert np.isfinite(b).any()
+              mid,cm=observe(prior,bed,kw)
+              check(a,mid)
+              print('CALLS',name,dict(ca),dict(cm),dict(cb))
+              assert cb['offset']<ca['offset'] and cb['reads']<ca['reads']
+              from itertools import permutations
+              timings={old:[],prior:[],new:[]}
+              orders=list(permutations(timings))
+              for i in range(12):
+                  for m in orders[i%6]:
+                      start=time.perf_counter()
+                      result=run(m,bed,kw)
+                      timings[m].append((time.perf_counter()-start)*1000)
+                      check(a,result)
+              x,h,y=map(statistics.median,timings.values())
+              print(f'RESULT {name} old_ms={x:.2f} prior_ms={h:.2f} new_ms={y:.2f} speedup={x/y:.2f}')
+          PY
+      - name: Run upstream lint and tests
+        if: success() || failure()
+        run: |
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+          python -m pytest -q --tb=short
+      - name: Compare parallel stacks, boundaries and CLI output
+        if: matrix.python == '3.12' && !cancelled()
+        run: |
+          git show HEAD^^:cooltools/api/snipping.py > cooltools/api/before_snipping.py
+          cat > compare_workers.py <<'PY'
+          import time, warnings, statistics
+          from unittest.mock import patch
+          import bioframe, cooler, h5py, pandas as pd, numpy as np
+          from click.testing import CliRunner
+          from cooltools.cli import cli
+          from cooltools.api import snipping as new, before_snipping as old
+
+          def same(a,b):
+              np.testing.assert_array_equal(a,b,strict=True)
+
+          if __name__=='__main__':
+              warnings.filterwarnings('ignore',message='Some features do not have view')
+              filename='tests/data/CN.mm9.1000kb.cool'
+              clr=cooler.Cooler(filename)
+              view=bioframe.read_table('tests/data/CN.mm9.toy_regions.bed',schema='bed4')
+              exp=pd.read_table('tests/data/CN.mm9.toy_expected.tsv')
+              size=clr.binsize
+              assert size==1000000
+              # Unaligned view starts, two chromosomes, reversed region ordering.
+              n=0
+              for delta in [0,1,500000,999999]:
+                  off=view.copy()
+                  off['start']+=delta
+                  off.loc[1,'end']=130000000+delta
+                  for weight in [False,True]:
+                      pair=[mod.CoolerSnipper(clr,view_df=off,cooler_opts={'balance':weight},min_diag=None) for mod in (old,new)]
+                      for key in [('foo','foo'),('foo','bar'),('bar','foo'),('bar','bar')]:
+                          mat=[sn.select(*key) for sn in pair]
+                          same(*(a.toarray() for a in mat))
+                          assert pair[0].offsets==pair[1].offsets
+                          for attr in ['_isnan1','_isnan2']:
+                              same(*(getattr(a,attr) for a in pair))
+                          last1,last2=mat[0].shape
+                          for i,j in [(-1,0),(0,0),(last1-3,last2-3),(last1-2,last2-3),(2,4)]:
+                              tup=tuple((100+k)*size for k in (i,i+3,j,j+3))
+                              a,b=[sn.snip(m,*key,tup) for sn,m in zip(pair,mat)]
+                              same(a,b)
+                              assert b.shape==(3,3)
+                              if i<0 or i+3>last1: assert np.isnan(b).all()
+                              n+=1
+              print('CONTROL',n,'offset and boundary comparisons OK')
+              bed=pd.DataFrame({'chrom':['chr2','chr1','chr1','chr2','chr1','chr2'],'start':[110,112,80,127,118,104]})
+              bed['start']*=size
+              bed['end']=bed['start']+5*size
+              paired=bed.add_suffix('1').join(bed.add_suffix('2'))
+              paired[['start2','end2']]+=4*size
+              n=0
+              for table in [bed,paired]:
+                  for settings in [dict(view_df=view),dict(view_df=view,clr_weight_name=None),dict(view_df=view,expected_df=exp)]:
+                      for flank in [None,2*size]:
+                          ref=old.pileup(clr, table.copy(),flank=flank,nproc=1,**settings)
+                          for mod,workers in [(old,2),(new,1),(new,2)]:
+                              got=mod.pileup(clr, table.copy(),flank=flank,nproc=workers,**settings)
+                              same(ref,got)
+                              assert np.isnan(got[2]).all() and np.isfinite(got[0]).any()
+                              n+=1
+              print('CONTROL',n,'parallel BED/BEDPE results equal to original serial, including unassigned row')
+              rng=np.random.default_rng(2712)
+              mixed=pd.DataFrame({'chrom':['chr1','chr2']*500,'start':rng.integers(40000000,135000000,1000)})
+              mixed['end']=mixed['start']+1
+              mixed.to_csv('mixed.bed',sep='\t',header=False,index=False)
+              for kind in ['single','mixed']:
+                  features=mixed.copy()
+                  if kind=='single': features['chrom']='chr1'
+                  reference=old.pileup(clr, features.copy(),nproc=1,flank=30*size,min_diag=0)
+                  assert reference.shape==(1000,61,61) and np.isfinite(reference).any()
+                  for workers in [1,2]:
+                      times={old:[],new:[]}
+                      for i in range(7):
+                          for mod in ([old,new] if i%2==0 else [new,old]):
+                              t=time.perf_counter()
+                              result=mod.pileup(clr,features.copy(),nproc=workers,flank=30*size,min_diag=0)
+                              elapsed=1000*(time.perf_counter()-t)
+                              same(result,reference)
+                              del result
+                              if i: times[mod].append(elapsed)
+                      x,y=map(statistics.median,times.values())
+                      print(f'PARALLEL {kind} nproc={workers} old_ms={x:.2f} new_ms={y:.2f} speedup={x/y:.3f}')
+              for fmt in ['npz','hdf5']:
+                  for mod in [old,new]:
+                      fname=('old' if mod==old else 'new')+'.'+fmt
+                      with patch.object(new,'pileup',mod.pileup):
+                          r=CliRunner().invoke(cli,['pileup',filename,'mixed.bed','--flank','30000000','--features-format','bed','--store-snips','--ignore-diags','0','--clr-weight-name','weight','--nproc','2','--out-format',fmt,'--out',fname])
+                      if r.exception: raise r.exception
+                      assert r.exit_code==0
+                      with (np.load(fname) if fmt=='npz' else h5py.File(fname,'r')) as f:
+                          same(f['stack'][...],reference)
+                          if mod==old: agg=f['pileup'][...]
+                          else: same(agg,f['pileup'][...])
+                  print('CLI',fmt,'HDF5/NPZ datasets stack and aggregate equal, nproc=2')
+          PY
+          python -u compare_workers.py
