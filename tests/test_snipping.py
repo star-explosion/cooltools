@@ -487,23 +487,23 @@ def test_snipper_with_view_and_expected(request):
         assert snippet.shape is not None
 
 
-def test_pileup_skips_unused_region_offsets(request, monkeypatch):
+def test_pileup_fixed_bins_without_offset_reads(request, monkeypatch):
     clr = cooler.Cooler(op.join(request.fspath.dirname, "data/CN.mm9.1000kb.cool"))
     view = bioframe.read_table(
         op.join(request.fspath.dirname, "data/CN.mm9.toy_regions.bed"), schema="bed4"
     )
     windows = pd.DataFrame(
-        {"chrom": ["chr1", "chr1"], "start": [80_000_000, 110_000_000],
-         "end": [85_000_000, 115_000_000]}
+        {
+            "chrom": ["chr1", "chr1"],
+            "start": [80_000_000, 110_000_000],
+            "end": [85_000_000, 115_000_000],
+        }
     )
-    offset = clr.offset
 
-    def check_offset(region):
-        chrom = region if isinstance(region, str) else region.iloc[0]
-        assert chrom != "chr2"
-        return offset(region)
+    def unexpected_offset(region):
+        pytest.fail(f"Unexpected offset lookup for {region}")
 
-    monkeypatch.setattr(clr, "offset", check_offset)
+    monkeypatch.setattr(clr, "offset", unexpected_offset)
     with pytest.warns(UserWarning, match="Some features"):
         stack = cooltools.api.snipping.pileup(clr, windows, view_df=view, flank=None)
     assert stack.shape == (2, 5, 5)
@@ -511,11 +511,31 @@ def test_pileup_skips_unused_region_offsets(request, monkeypatch):
     assert np.isfinite(stack[1]).any()
 
 
+def test_select_variable_bins(tmp_path):
+    path = str(tmp_path / "variable.cool")
+    bins = pd.DataFrame(
+        {"chrom": ["chr1"] * 4, "start": [0, 10, 30, 45], "end": [10, 30, 45, 60]}
+    )
+    pixels = pd.DataFrame({"bin1_id": [1], "bin2_id": [3], "count": [7]})
+    cooler.create_cooler(path, bins, pixels)
+    clr = cooler.Cooler(path)
+    assert clr.binsize is None
+    view = pd.DataFrame({"chrom": ["chr1"], "start": [11], "end": [60], "name": ["foo"]})
+    snipper = cooltools.api.snipping.CoolerSnipper(
+        clr, view_df=view, cooler_opts={"balance": False}
+    )
+    matrix = snipper.select("foo", "foo")
+    assert snipper.offsets["foo"] == 1
+    assert matrix.shape == (3, 3)
+    assert matrix[0, 2] == 7
+
+
 def test_unbalanced_rectangular_snip(request):
     clr = cooler.Cooler(op.join(request.fspath.dirname, "data/CN.mm9.1000kb.cool"))
     view = bioframe.read_table(
         op.join(request.fspath.dirname, "data/CN.mm9.toy_regions.bed"), schema="bed4"
     )
+    view.loc[1, "start"] = 100_500_000
     view.loc[1, "end"] = 130_000_000
     snipper = cooltools.api.snipping.CoolerSnipper(
         clr, view_df=view, cooler_opts={"balance": False}, min_diag=None

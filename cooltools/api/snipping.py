@@ -286,7 +286,11 @@ def _pileup(features, data_select, data_snip, map=map):
 
 def _region_info(clr, coords, weight_name, size):
     """Return the chromosome-relative bin offset and mask for one matrix axis."""
-    offset = clr.offset(coords) - clr.offset(coords.iloc[0])
+    if clr.binsize is None:
+        offset = clr.offset(coords) - clr.offset(coords.iloc[0])
+    else:
+        # With uniform bins the chromosome offset cancels out.
+        offset = int(coords["start"]) // clr.binsize
     if weight_name:
         mask = np.isnan(clr.bins()[weight_name].fetch(coords).values)
     else:
@@ -373,7 +377,9 @@ class CoolerSnipper:
             Sparse matrix of the selected portion of the data from the cooler
         """
         region1_coords = self.view_df.loc[region1]
-        region2_coords = region1_coords if region1 == region2 else self.view_df.loc[region2]
+        region2_coords = (
+            region1_coords if region1 == region2 else self.view_df.loc[region2]
+        )
         matrix = self.clr.matrix(**self.cooler_opts).fetch(
             region1_coords, region2_coords
         )
