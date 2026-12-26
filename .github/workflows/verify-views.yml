@@ -1,0 +1,154 @@
+name: Compare pileups with additional unused view regions
+on:
+  push:
+    branches: ['verify/pileup-views-f573e29']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install project dependencies
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^^)" = "06339302a3750bb1ddff42fea49598806d0b40c9"
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install numpy cython flake8
+          python -m pip install -r requirements-dev.txt
+          python -m pip install -e .
+          git show HEAD^^:cooltools/api/snipping.py > cooltools/api/before_snipping.py
+      - name: Check the underlying counts, masks and offsets, then benchmark pileup
+        run: |
+          python -u - <<'PY'
+          import platform, time, warnings
+          from collections import Counter
+          from statistics import median
+          from pathlib import Path
+          from unittest.mock import patch
+          import numpy as np
+          import pandas as pd
+          import h5py, cooler
+          from cooltools.api import snipping as new, before_snipping as old
+          for module in (old,new):
+              assert Path(module.__file__).resolve().parent == Path('cooltools/api').resolve()
+          print('ENV',platform.python_version(),np.__version__,pd.__version__,cooler.__version__,h5py.__version__)
+          clr = cooler.Cooler('tests/data/CN.mm9.1000kb.cool')
+          b=clr.binsize
+          assert b==1000000
+          sizes=clr.chromsizes
+          print('INPUT',len(sizes),sizes.to_dict())
+          view=[(c,95*b+b//2,125*b+b//2,'used_'+c) for c in ['chr1','chr2']]
+          for chrom,size in sizes.items():
+              if chrom not in ('chr1','chr2'):
+                  for lo in range(0,int(size)-10*b+1,10*b):
+                      view.append((chrom,lo,lo+10*b,'unused_'+str(len(view))))
+          print('INPUT available regions',len(view))
+          assert len(view)>=200
+          views={n:pd.DataFrame(view[:n],columns=['chrom','start','end','name']) for n in [2,20,100,200]}
+          bed=pd.read_table('tests/data/CN.mm9.toy_features.bed',names=['chrom','start','end'])
+          assert bed.chrom.to_list()==['chr1','chr2']
+          def expected(features,weight):
+              arr=[]
+              for row in features.itertuples():
+                  x=(row.start+row.end)//(2*b)
+                  if x-2<95 or x+2>=126 or not (95*b+b//2<=row.start<125*b+b//2):
+                      arr.append(np.full((5,5),np.nan))
+                      continue
+                  region=(row.chrom,(x-2)*b,(x+3)*b)
+                  m=clr.matrix(balance=False).fetch(region).astype(float)
+                  if weight:
+                      w=clr.bins()['weight'].fetch(region).to_numpy()
+                      m*=np.outer(w,w)
+                  i,j=np.indices((5,5))
+                  m[np.abs(i-j)<2]=np.nan
+                  arr.append(m)
+              return np.stack(arr)
+          def call(module,features,view,weight):
+              return module.pileup(clr,features.copy(),flank=2*b,view_df=view,clr_weight_name=weight,min_diag=2,nproc=1)
+          def observe(module,features,view,weight):
+              reads=Counter()
+              offset=clr.offset
+              fetch=h5py.Dataset.__getitem__
+              def getitem(ds,*a,**kw):
+                  reads['datasets']+=1
+                  return fetch(ds,*a,**kw)
+              def count(*args,**kwargs):
+                  reads['offset']+=1
+                  return offset(*args,**kwargs)
+              with patch.object(clr,'offset',count),patch.object(h5py.Dataset,'__getitem__',getitem):
+                  data=call(module,features,view,weight)
+              return data,reads
+          warnings.filterwarnings('ignore',message='Some features do not have view')
+          # Boundary centers, duplicates and mixed input order with two out-of-view entries.
+          centers=[100,100,98,121,115,80,122,98,90,120]
+          extra=pd.DataFrame(dict(chrom=['chr2','chr1']*5,start=np.array(centers)*b+11))
+          extra['end']=extra.start+1
+          for weight in ['weight',None]:
+              for features in [bed,extra]:
+                  truth=expected(features,weight)
+                  assert np.isfinite(truth).any()
+                  if features is extra:
+                      assert np.isnan(truth[[5,8]]).all()
+                  for n,df in views.items():
+                      a,ca=observe(old,features,df,weight)
+                      c,cc=observe(new,features,df,weight)
+                      np.testing.assert_array_equal(a,c,strict=True)
+                      np.testing.assert_allclose(c,truth,rtol=1e-12,atol=0,equal_nan=True)
+                      assert ca['offset']>=n and cc['offset']==0 and ca['datasets']>cc['datasets']
+                      print('CONTROL',weight,len(features),n,dict(ca),dict(cc))
+              for n,df in views.items():
+                  timings={old:[],new:[]}
+                  for i in range(9):
+                      for module in ((new,old) if i%2==0 else (old,new)):
+                          start=time.perf_counter()
+                          result=call(module,bed,df,weight)
+                          elapsed=1000*(time.perf_counter()-start)
+                          if i:
+                              timings[module].append(elapsed)
+                  x,y=map(median,timings.values())
+                  print('RESULT',weight,n,round(x,3),round(y,3),round(x/y,3),'ms pairs',[[round(v,2) for v in xs]for xs in timings.values()])
+          # Uneven bins, nonzero starts on the second chromosome, masks and trans selection.
+          bins=pd.DataFrame(dict(chrom=['chr1']*5+['chr2']*5,start=[0,8,23,39,55,0,11,24,37,52],end=[8,23,39,55,61,11,24,37,52,60]))
+          bins['RU']=np.array([1,.5,np.nan,2,1,1,.5,2,np.nan,1])
+          a,bids=np.triu_indices(10)
+          pix=pd.DataFrame(dict(bin1_id=a,bin2_id=bids,count=1+10*a+bids))
+          uri='variable.cool'
+          cooler.create_cooler(uri,bins,pix,ordered=True)
+          var=cooler.Cooler(uri)
+          assert var.binsize is None
+          count=0
+          for start1 in (0,1,8,9,23):
+              for start2 in (0,10,11,12,24):
+                  df=pd.DataFrame(dict(chrom=['chr1','chr2'],start=[start1,start2],end=[61,60],name=['first','second']))
+                  offsets={'first':int(np.searchsorted(bins.start.to_numpy()[:5],start1,side='right')-1),'second':int(np.searchsorted(bins.start.to_numpy()[5:],start2,side='right')-1)}
+                  for weight in [False,'RU']:
+                      for sparse in [False,True]:
+                          snippers=[m.CoolerSnipper(var,view_df=df,cooler_opts=dict(balance=weight,sparse=sparse),min_diag=None) for m in (old,new)]
+                          for r1,r2 in [('first','second'),('second','first'),('second','second'),('first','first')]:
+                              mats=[s.select(r1,r2) for s in snippers]
+                              np.testing.assert_array_equal(*[m.toarray() if sparse else m for m in mats],strict=True)
+                              assert mats[1].shape==(5-offsets[r1],5-offsets[r2])
+                              for s in snippers:
+                                  assert s.offsets[r1]==offsets[r1] and s.offsets[r2]==offsets[r2]
+                                  for key,mask in [(r1,s._isnan1),(r2,s._isnan2)]:
+                                      w=bins.RU.to_numpy().reshape(2,5)[int(key=='second'),offsets[key]:]
+                                      np.testing.assert_array_equal(mask,np.isnan(w) if weight else np.zeros(len(w),bool),strict=True)
+                              count+=1
+          print('CONTROL variable bins with chromosome-relative offsets and masks',count)
+          PY
