@@ -1,0 +1,119 @@
+name: Check custom-weight pileup outputs on a synthetic 200 bp cooler
+on:
+  push:
+    branches: ['verify/pileup-ru-f573e29']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and verify the source revisions
+        run: |
+          set -eu
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          test "$(git rev-parse HEAD^^)" = 06339302a3750bb1ddff42fea49598806d0b40c9
+          git diff --name-only HEAD^^ HEAD
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install numpy cython
+          python -m pip install -r requirements-dev.txt
+          python -m pip install -e .
+          git show HEAD^^:cooltools/api/snipping.py > cooltools/api/before_snipping.py
+      - name: Compare CLI outputs and check the window values independently
+        run: |
+          cat > compare_ru.py <<'PY'
+          from pathlib import Path
+          import platform, warnings, time
+          from unittest.mock import patch
+          import numpy as np, pandas as pd, cooler, h5py
+          from click.testing import CliRunner
+          from cooltools.cli import cli
+          from cooltools.api import snipping as new, before_snipping as old
+          if __name__=='__main__':
+              for mod in (old,new):
+                  assert Path(mod.__file__).resolve().parent == Path('cooltools/api').resolve()
+              print('ENV',platform.python_version(),np.__version__,pd.__version__,cooler.__version__)
+              rng=np.random.default_rng(555)
+              n=1600
+              ids=np.arange(2*n)
+              bins=pd.DataFrame(dict(chrom=np.repeat(['chr1','chr2'],n),start=(ids%n)*200,end=(ids%n+1)*200))
+              weights=(ids%7+1)/8
+              weights[::43]=np.nan
+              bins['RU']=weights
+              bins['weight']=1.
+              pixels=[]
+              for d in (0,1,7,30,60):
+                  x=ids[(ids%n)+d<n]
+                  pixels.append(pd.DataFrame(dict(bin1_id=x,bin2_id=x+d,count=x%19+d+1)))
+              pixels.append(pd.DataFrame(dict(bin1_id=ids[:n],bin2_id=ids[:n]+n,count=3)))
+              pix=pd.concat(pixels,ignore_index=True).sort_values(['bin1_id','bin2_id'])
+              uri='inter.mcool::/resolutions/200'
+              cooler.create_cooler(uri,bins,pix,ordered=True)
+              clr=cooler.Cooler(uri)
+              assert clr.binsize==200 and clr.shape==(3200,3200)
+              vals=rng.integers(31,n-31,size=1000)
+              starts=vals*200+11
+              f=pd.DataFrame(dict(chrom=['chr1','chr2']*500,start=starts,end=starts+1))
+              print('CONTROL synthetic cooler',clr.shape,len(pix),'pixels')
+              for layout in ['chr1','chr2','mixed']:
+                  bed=f.copy()
+                  if layout!='mixed':
+                      bed['chrom']=layout
+                  bed.to_csv('features.bed',sep='\t',index=False,header=False)
+                  ref=None
+                  for mod,workers in [(old,1),(new,1),(old,12),(new,12)]:
+                      fname=f'{layout}-{mod.__name__.split(".")[-1]}-{workers}.hdf5'
+                      cmd=['pileup','--out-format','HDF5','--flank','6000','--features-format','bed','--out',fname,'--store-snips','--nproc',str(workers),'--ignore-diags','0','--clr-weight-name','RU',uri,'features.bed']
+                      with patch.object(new,'pileup',wraps=mod.pileup) as actual:
+                          result=CliRunner().invoke(cli,cmd)
+                          if result.exception: raise result.exception
+                          assert result.exit_code==0
+                          actual.assert_called_once()
+                          kw=actual.call_args.kwargs
+                          assert kw['clr_weight_name']=='RU' and kw['min_diag']==0 and kw['nproc']==workers
+                      with h5py.File(fname,'r') as h:
+                          assert set(h)=={'stack','pileup'}
+                          stack=h['stack'][...]
+                          agg=h['pileup'][...]
+                      assert stack.shape==(1000,61,61) and agg.shape==(61,61)
+                      if ref is None:
+                          ref=stack,agg
+                      else:
+                          np.testing.assert_array_equal(stack,ref[0],strict=True)
+                          np.testing.assert_array_equal(agg,ref[1],strict=True)
+                      print('CLI',layout,workers,mod.__name__,'shape',stack.shape,'finite',np.isfinite(stack).sum())
+                  for k,middle in enumerate(vals):
+                      global_bin=middle+(n if bed.chrom.iat[k]=='chr2' else 0)
+                      x=global_bin+np.arange(-30,31)
+                      i,j=x[:,None],x[None,:]
+                      sep=abs(i-j)
+                      raw=np.where(np.isin(sep,[0,1,7,30,60]),np.minimum(i,j)%19+sep+1,0)
+                      expected=raw*weights[i]*weights[j]
+                      np.testing.assert_array_equal(ref[0][k],expected)
+                  np.testing.assert_array_equal(ref[1],np.nanmean(ref[0],axis=0))
+                  print('CONTROL',layout,'1000 windows and aggregate match direct construction')
+              paired=f.iloc[:10].add_suffix('1').join(f.iloc[:10].add_suffix('2'))
+              paired.loc[[1,4,8],'chrom2']=paired.loc[[1,4,8],'chrom1'].map({'chr1':'chr2','chr2':'chr1'})
+              with warnings.catch_warnings():
+                  warnings.simplefilter('ignore',UserWarning)
+                  a,b=[mod.pileup(clr,paired.copy(),flank=6000,min_diag=0,clr_weight_name='RU') for mod in (old,new)]
+              np.testing.assert_array_equal(a,b,strict=True)
+              np.testing.assert_array_equal(np.where(np.isnan(b).all(axis=(1,2)))[0],[1,4,8])
+              print('CONTROL unmatched cross-chromosome BEDPE entries remain unassigned')
+          PY
+          python -u compare_ru.py
