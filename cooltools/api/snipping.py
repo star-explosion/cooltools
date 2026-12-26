@@ -266,22 +266,38 @@ def _pileup(features, data_select, data_snip, map=map):
     )  # fill in unanotated view regions with empty string
     features["_rank"] = range(len(features))
 
-    # cumul_stack = []
-    # orig_rank = []
-    cumul_stack, orig_rank = zip(
+    stacks, ranks = zip(
         *map(
             partial(_extract_stack, data_select, data_snip),
             # Note that unannotated regions will form a separate group
             features.groupby("region", sort=False),
         )
     )
-    # Restore the original rank of the input features
-    cumul_stack = np.concatenate(cumul_stack, axis=0)
-    orig_rank = np.concatenate(orig_rank)
+    if len(stacks) == 1:
+        return stacks[0]
 
-    idx = np.argsort(orig_rank)
-    cumul_stack = cumul_stack[idx, :, :]
-    return cumul_stack
+    # Restore input order while combining groups, without a full intermediate stack.
+    shape = stacks[0].shape[1:]
+    if any(stack.shape[1:] != shape for stack in stacks):
+        raise ValueError("Pileup accepts only windows of the same size")
+    result = np.empty((len(features), *shape), dtype=np.result_type(*stacks))
+    for stack, rank in zip(stacks, ranks):
+        result[rank] = stack
+    return result
+
+
+def _region_info(clr, coords, weight_name, size):
+    """Return the chromosome-relative bin offset and mask for one matrix axis."""
+    if clr.binsize is None:
+        offset = clr.offset(coords) - clr.offset(coords.iloc[0])
+    else:
+        # With uniform bins the chromosome offset cancels out.
+        offset = int(coords["start"]) // clr.binsize
+    if weight_name:
+        mask = np.isnan(clr.bins()[weight_name].fetch(coords).values)
+    else:
+        mask = np.zeros(size, dtype=bool)
+    return offset, mask
 
 
 class CoolerSnipper:
@@ -363,35 +379,25 @@ class CoolerSnipper:
             Sparse matrix of the selected portion of the data from the cooler
         """
         region1_coords = self.view_df.loc[region1]
-        region2_coords = self.view_df.loc[region2]
-        self.offsets[region1] = self.clr.offset(region1_coords) - self.clr.offset(
-            region1_coords.iloc[0]
-        )
-        self.offsets[region2] = self.clr.offset(region2_coords) - self.clr.offset(
-            region2_coords.iloc[0]
+        region2_coords = (
+            region1_coords if region1 == region2 else self.view_df.loc[region2]
         )
         matrix = self.clr.matrix(**self.cooler_opts).fetch(
             region1_coords, region2_coords
         )
-        if self.clr_weight_name:
-            self._isnan1 = np.isnan(
-                self.clr.bins()[self.clr_weight_name].fetch(region1_coords).values
-            )
-            self._isnan2 = np.isnan(
-                self.clr.bins()[self.clr_weight_name].fetch(region2_coords).values
-            )
+        self.offsets[region1], self._isnan1 = _region_info(
+            self.clr, region1_coords, self.clr_weight_name, matrix.shape[0]
+        )
+        if region1 == region2:
+            self._isnan2 = self._isnan1
         else:
-            self._isnan1 = np.zeros_like(
-                self.clr.bins()["start"].fetch(region1_coords).values
-            ).astype(bool)
-            self._isnan2 = np.zeros_like(
-                self.clr.bins()["start"].fetch(region2_coords).values
-            ).astype(bool)
+            self.offsets[region2], self._isnan2 = _region_info(
+                self.clr, region2_coords, self.clr_weight_name, matrix.shape[1]
+            )
         if self.cooler_opts["sparse"]:
             matrix = matrix.tocsr()
         if self.min_diag is not None:
-            lo, hi = self.clr.extent(region1_coords)
-            diags = np.arange(hi - lo, dtype=np.int32)
+            diags = np.arange(matrix.shape[0], dtype=np.int32)
             self.diag_indicators[region1] = LazyToeplitz(-diags, diags)
         return matrix
 
@@ -568,41 +574,21 @@ class ObsExpSnipper:
         """
         if not region1 == region2:
             raise ValueError("ObsExpSnipper is implemented for cis contacts only.")
-        region1_coords = self.view_df.loc[region1]
-        region2_coords = self.view_df.loc[region2]
-        self.offsets[region1] = self.clr.offset(region1_coords) - self.clr.offset(
-            region1_coords.iloc[0]
-        )
-        self.offsets[region2] = self.clr.offset(region2_coords) - self.clr.offset(
-            region2_coords.iloc[0]
-        )
-        matrix = self.clr.matrix(**self.cooler_opts).fetch(
-            region1_coords, region2_coords
-        )
+        coords = self.view_df.loc[region1]
+        matrix = self.clr.matrix(**self.cooler_opts).fetch(coords, coords)
         if self.cooler_opts["sparse"]:
             matrix = matrix.tocsr()
-        if self.clr_weight_name:
-            self._isnan1 = np.isnan(
-                self.clr.bins()[self.clr_weight_name].fetch(region1_coords).values
-            )
-            self._isnan2 = np.isnan(
-                self.clr.bins()[self.clr_weight_name].fetch(region2_coords).values
-            )
-        else:
-            self._isnan1 = np.zeros_like(
-                self.clr.bins()["start"].fetch(region1_coords).values
-            ).astype(bool)
-            self._isnan2 = np.zeros_like(
-                self.clr.bins()["start"].fetch(region2_coords).values
-            ).astype(bool)
+        self.offsets[region1], self._isnan1 = _region_info(
+            self.clr, coords, self.clr_weight_name, matrix.shape[0]
+        )
+        self._isnan2 = self._isnan1
         self._expected = LazyToeplitz(
             self.expected.groupby(["region1", "region2"])
             .get_group((region1, region2))[self.expected_value_col]
             .values
         )
         if self.min_diag is not None:
-            lo, hi = self.clr.extent(region1_coords)
-            diags = np.arange(hi - lo, dtype=np.int32)
+            diags = np.arange(matrix.shape[0], dtype=np.int32)
             self.diag_indicators[region1] = LazyToeplitz(-diags, diags)
         return matrix
 
@@ -929,40 +915,6 @@ def pileup(
         )
     elif clr_weight_name in [None, False]:
         min_diag = 2
-
-    # Find region offsets and then subtract them from the feature extents
-
-    region_offsets = view_df[["chrom", "start", "end"]].apply(clr.offset, axis=1)
-    region_offsets_dict = dict(zip(view_df["name"].values, region_offsets))
-
-    features_df["region_offset"] = features_df["region"].replace(region_offsets_dict)
-
-    if feature_type == "bed":
-        features_df[["lo", "hi"]] = (
-            features_df[["lo", "hi"]]
-            .subtract(
-                features_df["region_offset"].fillna(0),
-                axis=0,
-            )
-            .astype(int)
-        )
-    else:
-        features_df[["lo1", "hi1"]] = (
-            features_df[["lo1", "hi1"]]
-            .subtract(
-                features_df["region_offset"].fillna(0),
-                axis=0,
-            )
-            .astype(int)
-        )
-        features_df[["lo2", "hi2"]] = (
-            features_df[["lo2", "hi2"]]
-            .subtract(
-                features_df["region_offset"].fillna(0),
-                axis=0,
-            )
-            .astype(int)
-        )
 
     # TODO move view, expected and other checks in the user-facing functions, add tests
 
