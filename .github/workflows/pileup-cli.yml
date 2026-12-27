@@ -1,0 +1,165 @@
+name: Compare complete CLI pileups with single and multiple workers
+on:
+  push:
+    branches: ['verify/pileup-cli-f573e29']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+        fixture: [mm9, hg19]
+        workers: [1, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install project dependencies
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^^)" = "06339302a3750bb1ddff42fea49598806d0b40c9"
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install numpy cython flake8
+          python -m pip install -r requirements-dev.txt
+          python -m pip install -e .
+          git show HEAD^^:cooltools/api/snipping.py > cooltools/api/before_snipping.py
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          test "$(git rev-parse HEAD^)" = aeacca8f2f23fb2899c56d9ebf3e13d166fb2798
+          git show HEAD^:cooltools/api/snipping.py > cooltools/api/middle_snipping.py
+      - name: Check every eligible center with and without normalization
+        env:
+          WORKERS: ${{ matrix.workers }}
+          CASE: ${{ matrix.fixture }}
+        run: |
+          python -u - <<'PY'
+          import os, platform, itertools, time, subprocess, warnings
+          from collections import Counter
+          from statistics import median
+          from pathlib import Path
+          from unittest.mock import patch
+          import h5py, numpy as np, pandas as pd, cooler
+          from cooltools.api import snipping as new, before_snipping as old, middle_snipping as mid
+          from cooltools.api.expected import expected_cis
+          from cooltools.lib.common import make_cooler_view
+          
+          mods=(old,mid,new)
+          for module,rev in zip(mods,('HEAD^^','HEAD^','HEAD')):
+              assert Path(module.__file__).resolve().read_bytes()==subprocess.check_output(['git','show',rev+':cooltools/api/snipping.py'])
+          print('ENV',platform.python_version(),np.__version__,pd.__version__,cooler.__version__,h5py.__version__)
+          case=os.environ['CASE']
+          if case=='mm9':
+              path=Path('tests/data/CN.mm9.1000kb.cool')
+          else:
+              name,size={'yeast':('yeast.10kb.cool',1773757),'hg19':('hg19.GM12878-MboI.matrix.2000kb.cool',122537)}[case]
+              path=Path(name)
+              url='https://raw.githubusercontent.com/open2c/cooler/6a041d9c7a24e6589c156fe5b3054d433c4b3103/tests/data/'+name
+              subprocess.run(['curl','-fsSL','--retry','3',url,'-o',name],check=True)
+              assert path.stat().st_size==size
+          clr=cooler.Cooler(str(path))
+          b=clr.binsize
+          print('INPUT',path,clr.shape,b,clr.chromnames,clr.bins().columns)
+          if 'weight' not in clr.bins().columns:
+              bias,stats=cooler.balance_cooler(clr,store=True)
+              print('CONTROL added weights',stats['converged'])
+              assert stats['converged']
+              clr=cooler.Cooler(str(path))
+          view=None
+          if any(len(c)==2 for c in clr.chromnames):
+              view=make_cooler_view(clr,ucsc_names=True)
+          print('CONTROL view', 'UCSC full names' if view is not None else 'default')
+          regions=make_cooler_view(clr) if view is None else view
+          weights=clr.bins()[:]['weight'].to_numpy()
+          counts=clr.matrix(balance=False)[:].astype(float)
+          assert counts.shape==clr.shape and np.any(counts>0)
+          rows=[]
+          for c in clr.chromnames:
+              start,end=clr.extent(c)
+              for i in range(2,end-start-2):
+                  rows.append((c,i,start+i))
+          np.random.default_rng(570).shuffle(rows)
+          bed=pd.DataFrame([(c,i*b+5,i*b+6) for c,i,_ in rows],columns=['chrom','start','end'])
+          paired=[(c,i,g) for c,i,g in rows if g+8<clr.extent(c)[1]]
+          pairs=pd.DataFrame([(c,i*b+5,i*b+6,c,(i+6)*b+5,(i+6)*b+6) for c,i,_ in paired],columns=['chrom1','start1','end1','chrom2','start2','end2'])
+          print('INPUT',case,'eligible chroms, windows BED and BEDPE',bed.chrom.nunique(),len(rows),pairs.chrom1.nunique(),len(paired))
+          ex=expected_cis(clr,view_df=view,smooth=False,aggregate_smoothed=False,nproc=1,ignore_diags=2)
+          bychrom={r.chrom:ex[ex.region1==r.name].sort_values('dist')['balanced.avg'].to_numpy() for r in regions.itertuples()}
+          print('CONTROL expected',len(ex))
+          def oracle(data,shift,weight,norm):
+              result=[]
+              for c,i,g in data:
+                  x=np.arange(g-2,g+3)
+                  y=x+shift
+                  sq=counts[np.ix_(x,y)].copy()
+                  if weight:
+                      sq*=np.outer(weights[x],weights[y])
+                  d=np.abs(y[None,:]-x[:,None])
+                  sq[d<2]=np.nan
+                  if norm:
+                      with np.errstate(invalid='ignore',divide='ignore'):
+                          sq/=bychrom[c][d]
+                  result.append(sq)
+              return np.stack(result)
+          
+          import sys, shutil
+          root=Path.cwd()
+          source=Path('cooltools/api/snipping.py')
+          env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1',PYTHONHASHSEED='0')
+          for tag,rev in [('before','HEAD^^'),('after','HEAD')]:
+              local=root/tag
+              shutil.copytree('cooltools',local/'cooltools',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+              correct=subprocess.check_output(['git','show',rev+':'+str(source)])
+              (local/source).write_bytes(correct)
+              path_used=subprocess.check_output([sys.executable,'-B','-c','from cooltools.api import snipping;print(snipping.__file__)'],cwd=local,env=env,text=True).strip()
+              assert Path(path_used).resolve()==local/source and Path(path_used).read_bytes()==correct
+              print('CONTROL imported',rev,path_used)
+          workers=int(os.environ['WORKERS'])
+          assert view is None
+          ex.to_csv('expected.tsv',sep='\t',index=False)
+          for typ,features,data,shift in [('bed',bed,rows,0),('bedpe',pairs,paired,6)]:
+              norm=bool(shift)
+              f=root/('features.'+typ)
+              features.to_csv(f,sep='\t',index=False,header=False)
+              truth=oracle(data,shift,'weight',norm)
+              with warnings.catch_warnings():
+                  warnings.simplefilter("ignore",RuntimeWarning)
+                  aggregate=np.nanmean(truth,axis=0)
+              stats={'before':[],'after':[]}
+              args=[sys.executable,'-B','-m','cooltools','pileup','--features-format',typ,'--flank',str(2*b),'--ignore-diags','2','--out-format','HDF5','--store-snips','--nproc',str(workers)]
+              if norm:
+                  args+=['--expected',str(root/'expected.tsv')]
+              ref=None
+              for itr in range(9):
+                  for tag in (list(stats) if itr%2==0 else list(stats)[::-1]):
+                      dest=root/f'{tag}-{typ}-{itr}.h5'
+                      cmd=args+['--out',str(dest),str(path.resolve()),str(f)]
+                      start=time.perf_counter()
+                      p=subprocess.run(cmd,cwd=root/tag,env=env,capture_output=True,timeout=90)
+                      t=time.perf_counter()-start
+                      assert p.returncode==0,p.stderr[-1500:]
+                      if itr:stats[tag].append(t)
+                      with h5py.File(dest,'r') as hf:
+                          assert set(hf)=={'stack','pileup'}
+                          obs=[hf[k][:]for k in ['stack','pileup']]
+                      if ref is None:ref=obs
+                      for r,x,y in zip(ref,obs,[truth,aggregate]):
+                          np.testing.assert_array_equal(x,r,strict=True)
+                          np.testing.assert_allclose(x,y,rtol=1e-10,atol=0,equal_nan=True)
+              a,z=map(median,stats.values())
+              print('CONTROL',case,workers,typ,len(data),'18 matching HDF5 files & independently checked datasets')
+              print('RESULT',case,workers,typ,norm,a,z,a/z,sum(x>y for x,y in zip(*stats.values())))
+              print('SAMPLES',case,workers,typ,stats)
+          
+          PY
