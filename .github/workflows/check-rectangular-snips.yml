@@ -1,0 +1,145 @@
+name: Verify rectangular snips, masks and bin reads across Cooler versions
+on:
+  push:
+    branches: ['verify/pileup-rectangles-f573e29']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11'
+            cooler: '0.9.1'
+          - python: '3.12'
+            cooler: '0.12.1'
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the impact on merge conflicts without running code from 475
+        run: |
+          test "$(git rev-parse HEAD)" = f573e2991aaaad725ae56f261a4d6cd5637aa4cb
+          test "$(git rev-parse HEAD^^)" = 06339302a3750bb1ddff42fea49598806d0b40c9
+          git diff --check HEAD^^ HEAD
+          git fetch --no-tags https://github.com/open2c/cooltools.git refs/pull/475/head
+          test "$(git rev-parse FETCH_HEAD)" = d1851b43dd7980c0ece3f0b07009da44dfc23d37
+          python3 - <<'PY'
+          import subprocess
+          for ref in ['HEAD^^','HEAD']:
+              p=subprocess.run(['git','merge-tree','--write-tree','--name-only',ref,'FETCH_HEAD'],text=True,capture_output=True)
+              assert p.returncode in [0,1],p.stderr
+              print('MERGE',ref,p.returncode,p.stdout.split('\n\n')[0].splitlines()[1:])
+              print('CHECK conflicts', [s for s in p.stdout.splitlines() if s.startswith('CONFLICT')])
+          PY
+          git show HEAD^^:cooltools/api/snipping.py > cooltools/api/before_snipping.py
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the exact Cooler release and current candidate
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          if [ "${{ matrix.cooler }}" = 0.9.1 ]; then
+            printf '%s\n' 'numpy==1.26.4' 'pandas==1.5.3' 'cooler==0.9.1' 'bioframe==0.7.2' 'scipy==1.13.1' > pins.txt
+          else
+            printf '%s\n' 'cooler==0.12.1' 'pandas==3.1.2' 'numpy==2.5.5' > pins.txt
+          fi
+          python -m pip install -c pins.txt numpy cython
+          python -m pip install -c pins.txt -r requirements.txt pytest
+          python -m pip install -c pins.txt --no-build-isolation -e .
+      - name: Compare selected axes and snippets to independently sliced matrices
+        run: |
+          python -u - <<'PY'
+          import cooler, numpy as np, pandas as pd, bioframe, platform
+          from pathlib import Path
+          from unittest.mock import patch
+          from cooltools.api import snipping as new, before_snipping as old
+          for lib in (new,old):
+              assert Path(lib.__file__).resolve().parent==Path('cooltools/api').resolve()
+          print('ENV',platform.python_version(),np.__version__,pd.__version__,cooler.__version__,bioframe.__version__)
+          assert cooler.__version__=='${{ matrix.cooler }}'
+          rng=np.random.default_rng(475)
+          bins=[]
+          for chrom,length in [('a',173),('b',126)]:
+              for x in range(0,length,10):
+                  bins.append((chrom,x,min(x+10,length)))
+          bins=pd.DataFrame(bins,columns=['chrom','start','end'])
+          count=len(bins)
+          vals=np.arange(1,count*count+1).reshape(count,count)
+          vals[(2*np.arange(count)[:,None]+np.arange(count)[None,:])%3!=1]=0
+          weights=rng.choice([0.5,1.,2.],count)
+          weights[[1,5,13,20,24,28]]=np.nan
+          bins['RU']=weights
+          spans={'left':(0,1,9),'right':(0,10,18),'other':(18,2,13)}
+          view=pd.DataFrame([('a',13,87,'left'),('a',105,173,'right'),('b',23,126,'other')],columns=['chrom','start','end','name'])
+          pairs=[('left','left'),('left','other'),('other','left'),('right','left'),('left','right'),('other','other'),('right','right'),('left','left')]
+          checked=offgrid=outside=delayed=0
+          from collections import Counter
+          hits=Counter()
+          for sym in [True,False]:
+              uri=f'layout-{sym}.cool'
+              matrix=np.triu(vals)+np.triu(vals,1).T if sym else vals
+              a,b=np.nonzero(np.triu(vals) if sym else vals)
+              pix=pd.DataFrame(dict(bin1_id=a,bin2_id=b,count=vals[a,b]))
+              cooler.create_cooler(uri,bins,pix,symmetric_upper=sym,triucheck=sym,ordered=True)
+              clr=cooler.Cooler(uri)
+              assert clr.binsize==10
+              for weight in [False,'RU']:
+                  full=matrix.astype(float)
+                  if weight:
+                      full=full*weights[:,None]*weights[None,:]
+                  tools=[lib.CoolerSnipper(clr,view_df=view,cooler_opts=dict(balance=weight),min_diag=None) for lib in (old,new)]
+                  for u,v in pairs:
+                      c1,l1,h1=spans[u]
+                      c2,l2,h2=spans[v]
+                      mats=[]
+                      for name,t in zip(['old','new'],tools):
+                          with patch.object(clr,'offset',wraps=clr.offset) as offset, patch.object(clr,'bins',wraps=clr.bins) as fetch:
+                              m=t.select(u,v)
+                              hits[name,'offset']+=offset.call_count
+                              hits[name,'bins']+=fetch.call_count
+                              if name=='new':
+                                  assert offset.call_count==0
+                                  assert fetch.call_count==(len({u,v}) if weight else 0),(name,fetch.call_count,u,v)
+                          assert (t.offsets[u],t.offsets[v])==(l1,l2)
+                          assert m.shape==(h1-l1,h2-l2)
+                          mats.append(m)
+                      for k in range(8):
+                          i,j=sorted(rng.choice(np.arange(l1,h1+1),size=2,replace=False))
+                          x,y=sorted(rng.choice(np.arange(l2,h2+1),size=2,replace=False))
+                          ends=(i*10,j*10,x*10,y*10)
+                          expected=full[c1+i:c1+j,c2+x:c2+y]
+                          for t,m in zip(tools,mats):
+                              observed=t.snip(m,u,v,ends)
+                              np.testing.assert_array_equal(observed,expected)
+                          checked+=1
+                          nonaligned=(i*10+1,j*10-1,x*10+1,y*10-1)
+                          a1,a2=[t.snip(m,u,v,nonaligned)for t,m in zip(tools,mats)]
+                          np.testing.assert_array_equal(a1,a2)
+                          offgrid+=1
+                      for t,m in zip(tools,mats):
+                          out=t.snip(m,u,v,((l1-1)*10,h1*10,l2*10,(h2+1)*10))
+                          assert np.isnan(out).all() and out.shape==(h1-l1+1,h2-l2+1)
+                      outside+=1
+                  delayed_outputs=[]
+                  for t in tools:
+                      saved=t.select('left','left')
+                      t.select('right','right')
+                      delayed_outputs.append(t.snip(saved,'left','left',(10,80,20,90)))
+                  np.testing.assert_array_equal(*delayed_outputs)
+                  delayed+=1
+          print('RESULT',checked,'slices match independent matrices;',offgrid,'nonaligned,',outside,'outside and',delayed,'delayed calls match baseline')
+          print('CHECK public method calls on 32 selections',dict(hits))
+          PY
+          git diff --exit-code HEAD -- cooltools/api/snipping.py tests/test_snipping.py
+      - name: Run snipping tests
+        if: ${{ !cancelled() }}
+        run: python -m pytest -q --tb=short tests/test_snipping.py
